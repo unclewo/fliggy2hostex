@@ -12,6 +12,10 @@
 // 备份转发邮箱：所有邮件都会转发一份到这里，便于核对和兜底
 const BACKUP_FORWARD = "you@example.com";
 
+// 可选失败告警 webhook（钉钉/企业微信机器人地址），默认空字符串 = 关闭。
+// 也可不写在这里，改用 Cloudflare Secret/变量 ALERT_WEBHOOK 注入（更安全，推荐）。
+const ALERT_WEBHOOK = "";
+
 // 百居易收入方式 ID（在百居易后台查看，例如「飞猪代收」对应的 ID）
 const INCOME_METHOD_ID = 0;
 
@@ -79,16 +83,62 @@ async function cancelByChannelId(env, tokenKey, channelId) {
   }
 }
 
+// 已知「有效」订单状态；只有查到这些状态才判定为已建单并跳过（幂等去重）。
+// 状态缺失或不在已知集合内时无法判断，宁可建单也不要漏单（可能重复，但漏单更糟）。
+const ACTIVE_STATUSES = new Set(["confirmed", "booked", "checked_in", "pending", "active", "reserved", "new"]);
+async function existsActiveByChannelId(env, tokenKey, channelId) {
+  try {
+    const q = await hostex(env, "GET", `/reservations?channel_id=${channelId}&offset=0&limit=5`, null, tokenKey);
+    return (q.data?.reservations || []).some(it => ACTIVE_STATUSES.has(String(it.status || "").toLowerCase()));
+  } catch (e) {
+    return false; // 查询失败无法判断，按未建单处理，避免漏单
+  }
+}
+
+// 改单时只提取带标签的旧订单号，避免把正文里的手机号等长数字误当旧单取消。
+function extractLabeledOldOrderIds(text, newOrderId) {
+  const ids = new Set();
+  const re = /(?:原订单号|旧订单号|原单号|旧单号|原订单编号|旧订单编号)[^0-9]{0,10}(\d{15,})/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] !== newOrderId) ids.add(m[1]);
+  }
+  return [...ids];
+}
+
+// 可选失败告警：兼容钉钉/企业微信机器人 text 格式。不含客人姓名电话。
+// 告警本身失败只吞掉异常，绝不影响备份转发和主流程。
+async function sendAlert(env, to, subject, reason) {
+  const webhook = (env && env.ALERT_WEBHOOK) || ALERT_WEBHOOK;
+  if (!webhook) return;
+  try {
+    await fetch(webhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        msgtype: "text",
+        text: { content: `[Fliggy2Hostex 告警] 收件地址: ${to || "(未知)"}\n主题: ${subject || "(无主题)"}\n失败原因: ${reason}` },
+      }),
+    });
+  } catch (e) { /* 告警失败不影响备份转发 */ }
+}
+
 export default {
   async email(message, env, ctx) {
     const to = (message.to || "").toLowerCase();
+    let subject = "";
+    let forwarded = false;
+    const forward = async () => {
+      if (!forwarded) { forwarded = true; await message.forward(BACKUP_FORWARD); }
+    };
+    try {
     const shopKey = Object.keys(SHOPS).find(k => to.startsWith(k));
-    if (!shopKey) { await message.forward(BACKUP_FORWARD); return; }
+    if (!shopKey) { await forward(); return; }
     const shop = SHOPS[shopKey];
     const TK = shop.token;
     const from = (message.from || "").toLowerCase();
     if (!from.endsWith("@notice.alitrip.com")) {
-      await message.forward(BACKUP_FORWARD);
+      await forward();
       return;
     }
     const raw = await new Response(message.raw).text();
@@ -109,23 +159,29 @@ export default {
 
     // HTML 正文: div/br 换行, 去标签
     text = text.replace(/<\/(div|p|tr)>/gi, "\n").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "");
-    const subject = message.headers.get("subject") || "";
+    subject = message.headers.get("subject") || "";
     const orderId = (subject.match(/(\d{15,})/) || text.match(/订单号[^0-9]*(\d{15,})/) || [])[1];
-    if (!orderId) { await message.forward(BACKUP_FORWARD); return; }
+    if (!orderId) { await sendAlert(env, to, subject, "解析失败: 未找到订单号"); await forward(); return; }
 
     // 取消单：主题或正文命中取消关键词，按订单号释放
     const isCancel = /取消订单提醒|cancellation/i.test(subject) || /订单已取消|成功取消订单/.test(text);
     if (isCancel) {
       await cancelByChannelId(env, TK, orderId);
-      await message.forward(BACKUP_FORWARD);
+      await forward();
       return;
     }
     // 新单 / 修改单识别：主题或正文任一命中（只看主题会漏单）
     const isModify = /修改单|modification/i.test(subject) || /修改单|订单已修改/.test(text);
-    if (!isModify && !/新订单|new booking/i.test(subject) && !/新订单|new booking/i.test(text)) { await message.forward(BACKUP_FORWARD); return; }
+    if (!isModify && !/新订单|new booking/i.test(subject) && !/新订单|new booking/i.test(text)) { await forward(); return; }
     if (isModify) {
-      // 修改单: 用新订单号建新单, 文中出现的旧订单号取消旧单
-      const ids = [...new Set(text.match(/\d{15,}/g) || [])].filter(id => id !== orderId);
+      // 修改单: 用新订单号建新单，只取消带「原订单号/旧订单号」等标签的旧单，
+      // 不再把正文所有长数字（手机号等）都当旧单号，避免误取消。
+      const ids = extractLabeledOldOrderIds(text, orderId);
+      if (ids.length === 0) {
+        // 没找到带标签的旧单号：保守处理，不取消任何旧单，只建新单；
+        // 旧单可能仍占用房间，需人工核对备份邮件后手动取消。
+        await sendAlert(env, to, subject, "改单未找到带标签的旧订单号，未取消旧单，请人工核对");
+      }
       for (const oldId of ids) await cancelByChannelId(env, TK, oldId);
     }
 
@@ -140,7 +196,11 @@ export default {
     const commission = Math.max(0, +(rate - received).toFixed(2));
 
     const hit = shop.map.find(([k]) => roomName.includes(k));
-    if (!hit || !hit[1] || !checkIn || !checkOut) { await message.forward(BACKUP_FORWARD); return; }
+    if (!hit || !checkIn || !checkOut) {
+      await sendAlert(env, to, subject, `解析失败: ${!hit ? "房型未匹配映射" : "入住/离店日期缺失"}`);
+      await forward(); return;
+    }
+    if (!hit[1]) { await forward(); return; } // 映射为 null = 该房型不同步，正常跳过不告警
 
     // 房型 -> 房间列表 -> 找空房
     const rt = await hostex(env, "GET", "/room_types?offset=0&limit=100", null, TK);
@@ -166,12 +226,16 @@ export default {
     }
     let created = 0;
     for (let i = 0; i < rooms; i++) {
+      const cid = rooms > 1 ? `${orderId}${i + 1}` : orderId;
+      // 幂等去重: 邮件重投时同 channel_id 已有有效订单则跳过建单（备份邮件照常转发）。
+      // 已取消的旧单不算（取消后同号重订要能建）；状态无法判断时 existsActive 返回 false，照常建单防漏单。
+      if (await existsActiveByChannelId(env, TK, cid)) continue;
       const overflow = i >= free.length; // 房型池满了: 借其他房型空房建单后移入订单盒子
       if (overflow && !fallbackId) break; // 全店满房无法建单, 只留备份邮件
       const d = await hostex(env, "POST", "/reservations", {
         property_id: overflow ? fallbackId : free[i],
         custom_channel_id: shop.channel,
-        channel_id: rooms > 1 ? `${orderId}${i + 1}` : orderId,
+        channel_id: cid,
         check_in_date: checkIn,
         check_out_date: checkOut,
         guest_name: guest,
@@ -187,7 +251,6 @@ export default {
       if (d.error_code === 200) {
         created++;
         if (overflow) {
-          const cid = rooms > 1 ? `${orderId}${i + 1}` : orderId;
           const q = await hostex(env, "GET", `/reservations?channel_id=${cid}&offset=0&limit=5`, null, TK);
           for (const it of (q.data?.reservations || [])) {
             await hostex(env, "POST", `/reservations/${it.stay_code || it.reservation_code}/move_to_box`, {}, TK);
@@ -196,6 +259,10 @@ export default {
       }
     }
     // 备份转发一份，便于核对
-    await message.forward(BACKUP_FORWARD);
+    await forward();
+    } catch (e) {
+      await sendAlert(env, to, subject, `处理异常: ${e && e.message ? e.message : e}`);
+      try { await forward(); } catch (_) { /* 转发也失败则无能为力 */ }
+    }
   },
 };
