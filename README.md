@@ -31,9 +31,27 @@ Cloudflare Worker（本项目 src/worker.js）
    - 确认收入方式（例如「飞猪代收」）的 ID。
 3. **飞猪商家后台**：把订单通知邮箱填成你域名下的地址（如 `shop1@example.com`）。
 
-## 部署步骤
+## 一键安装（推荐）
 
-### 方式一：wrangler（推荐）
+需要 Node.js 18+（https://nodejs.org）。clone 后跑一条命令，向导会引导你填域名、备份邮箱、百居易令牌，自动查渠道/收入方式 ID 让你编号选择，生成配置并部署：
+
+```bash
+git clone https://github.com/unclewo/fliggy2hostex.git
+cd fliggy2hostex
+./install.sh          # Windows PowerShell: .\install.ps1
+```
+
+向导做的事：检查 Node/wrangler 并引导登录 Cloudflare → 问域名、通知邮箱前缀、备份邮箱、百居易令牌（不回显、不保存）→ 用令牌查百居易自定义渠道和收入方式、编号选择 → 逐对输入房型映射 → 生成 `src/worker.js` 配置区和 `wrangler.toml` → `wrangler deploy` → 令牌经 stdin 写入 Secret `HOSTEX_TOKEN`（不出现在命令行和文件里）。
+
+Email Routing 规则：若运行前设置了环境变量 `CLOUDFLARE_API_TOKEN`（需该域名 Email Routing 编辑权限），向导会用 Cloudflare API 自动建规则；否则打印手动步骤，照着在控制台点几下即可（约 1 分钟，已有 catch-all 规则不要动）。
+
+只想先看会生成什么、不真部署：`node setup.mjs --dry-run`。
+
+一键安装只生成单店配置；多家店部署后在 `src/worker.js` 的 `SHOPS` 里按结构手动加。
+
+## 手动部署
+
+### 方式一：wrangler
 
 ```bash
 cp wrangler.toml.example wrangler.toml   # 改 name 等
