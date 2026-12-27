@@ -1,0 +1,8 @@
+# 复制为 wrangler.toml 后按需修改；wrangler.toml 已被 .gitignore 忽略
+name = "fliggy2hostex"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+# 百居易令牌不要写在这里，用 Secret：
+#   npx wrangler secret put HOSTEX_TOKEN
+# 多账号时再加：npx wrangler secret put HOSTEX_TOKEN_2
