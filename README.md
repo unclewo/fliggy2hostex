@@ -73,6 +73,20 @@ Cloudflare 控制台 › 你的域名 › 电子邮件 › Email Routing：
 
 订单备注只写飞猪房型名本身（自动去掉 `-无早`、`-限时退` 之类后缀）。
 
+### 怎么查渠道 ID 和收入方式 ID
+
+这两个 ID 在百居易后台界面里不显示，要用 API 查（先在百居易后台建好自定义渠道「飞猪」和收入方式「飞猪代收」，并拿到 API 令牌）。把下面命令里的 `你的令牌` 换成自己的令牌，在终端运行（Windows 可用 PowerShell 的 `curl.exe`，或用 Postman/Apifox 发同样的 GET 请求）：
+
+```bash
+# 自定义渠道列表 → 找「飞猪」渠道的 id，填 SHOPS[].channel
+curl -H "HOSTEX-ACCESS-TOKEN: 你的令牌" https://api.hostex.io/v3/custom_channels
+
+# 收入方式列表 → 找「飞猪代收」的 id，填 INCOME_METHOD_ID
+curl -H "HOSTEX-ACCESS-TOKEN: 你的令牌" https://api.hostex.io/v3/income_methods
+```
+
+返回是 JSON，每项都有 `id` 和名称，对号入座即可。注意：百居易内置渠道（携程、飞猪、美团等）不在自定义渠道列表里，必须自己建一个自定义渠道给本项目用。
+
 ## 验证状态
 
 作者自用三家店（两个百居易账号）实测：
